@@ -16,6 +16,7 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
@@ -25,6 +26,8 @@ import android.os.PowerManager
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.sqrt
 import kotlin.math.tanh
 
 /**
@@ -42,7 +45,10 @@ class VoiceService : Service() {
         const val EXTRA_DEVICE_ID = "device_id"
         const val EXTRA_NOISE = "noise_reduction"
         const val EXTRA_AGC = "auto_volume"
+        const val EXTRA_AEC = "echo_canceller"
+        const val EXTRA_LOW_DELAY = "low_delay"
         const val SAMPLE_RATE = 48000
+        private const val HP_COEF = 0.9845f   // 120 Hz high-pass: removes rumble and booming feedback
 
         private const val CHANNEL_ID = "teachvoice_voice"
         private const val NOTIFICATION_ID = 17
@@ -50,6 +56,7 @@ class VoiceService : Service() {
         // shared with the screen (read every 200 ms)
         @Volatile var running = false
         @Volatile var gain = 1.5f
+        @Volatile var gate = 5            // echo guard 0 (off) to 10 (strongest)
         @Volatile var level = 0f
         @Volatile var lastError: String? = null
         @Volatile var micName = ""
@@ -63,6 +70,13 @@ class VoiceService : Service() {
     @Volatile
     private var targetDeviceId = -1
 
+    // sound-processing state, used only by the audio thread
+    private var hpPrevIn = 0f
+    private var hpPrevOut = 0f
+    private var gateGain = 1f
+    private var gateOpen = true
+    private var holdSamples = 0
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -72,7 +86,9 @@ class VoiceService : Service() {
                 val ok = startEngine(
                     intent.getIntExtra(EXTRA_DEVICE_ID, -1),
                     intent.getBooleanExtra(EXTRA_NOISE, true),
-                    intent.getBooleanExtra(EXTRA_AGC, false)
+                    intent.getBooleanExtra(EXTRA_AGC, false),
+                    intent.getBooleanExtra(EXTRA_AEC, false),
+                    intent.getBooleanExtra(EXTRA_LOW_DELAY, true)
                 )
                 if (!ok) shutDown()
             }
@@ -136,7 +152,7 @@ class VoiceService : Service() {
 
     // ------------------------------------------------------------------ engine
 
-    private fun startEngine(deviceId: Int, noise: Boolean, agc: Boolean): Boolean {
+    private fun startEngine(deviceId: Int, noise: Boolean, agc: Boolean, aec: Boolean, lowDelay: Boolean): Boolean {
         if (running) return true
         val am = getSystemService(AUDIO_SERVICE) as AudioManager
         val target = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.id == deviceId }
@@ -172,18 +188,27 @@ class VoiceService : Service() {
             // not essential
         }
 
-        val t = Thread({ runAudio(am, target, noise, agc) }, "TeachVoiceAudio")
+        val t = Thread({ runAudio(am, target, noise, agc, aec, lowDelay) }, "TeachVoiceAudio")
         t.priority = Thread.MAX_PRIORITY
         worker = t
         t.start()
         return true
     }
 
-    private fun runAudio(am: AudioManager, target: AudioDeviceInfo, noise: Boolean, agc: Boolean) {
+    private fun runAudio(
+        am: AudioManager, target: AudioDeviceInfo,
+        noise: Boolean, agc: Boolean, aec: Boolean, lowDelay: Boolean
+    ) {
         var rec: AudioRecord? = null
         var track: AudioTrack? = null
         var noiseFx: NoiseSuppressor? = null
         var agcFx: AutomaticGainControl? = null
+        var aecFx: AcousticEchoCanceler? = null
+        hpPrevIn = 0f
+        hpPrevOut = 0f
+        gateGain = 1f
+        gateOpen = true
+        holdSamples = 0
         try {
             val frame = SAMPLE_RATE / 50                       // 20 ms of sound = 960 samples
             val inMin = AudioRecord.getMinBufferSize(
@@ -193,7 +218,7 @@ class VoiceService : Service() {
             rec = AudioRecord(
                 MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-                max(inMin * 2, frame * 2 * 4)
+                if (lowDelay) max(inMin, frame * 2 * 2) else max(inMin * 2, frame * 2 * 4)
             )
             if (rec.state != AudioRecord.STATE_INITIALIZED) {
                 throw IllegalStateException("The microphone could not start. Is another app using it?")
@@ -220,6 +245,10 @@ class VoiceService : Service() {
                 agcFx = AutomaticGainControl.create(rec.audioSessionId)
                 agcFx?.setEnabled(true)
             }
+            if (aec && AcousticEchoCanceler.isAvailable()) {
+                aecFx = AcousticEchoCanceler.create(rec.audioSessionId)
+                aecFx?.setEnabled(true)
+            }
 
             val outMin = AudioTrack.getMinBufferSize(
                 SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
@@ -239,7 +268,12 @@ class VoiceService : Service() {
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .build()
                 )
-                .setBufferSizeInBytes(max(outMin * 2, frame * 2 * 6))
+                .setBufferSizeInBytes(
+                    if (lowDelay) max(outMin, frame * 2 * 3) else max(outMin * 2, frame * 2 * 8)
+                )
+                .setPerformanceMode(
+                    if (lowDelay) AudioTrack.PERFORMANCE_MODE_LOW_LATENCY else AudioTrack.PERFORMANCE_MODE_NONE
+                )
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
             if (!track.setPreferredDevice(target)) {
@@ -250,11 +284,12 @@ class VoiceService : Service() {
             rec.startRecording()
 
             val buf = ShortArray(frame)
+            val tmp = FloatArray(frame)
             while (running) {
                 val n = rec.read(buf, 0, buf.size)
                 if (n < 0) throw IllegalStateException("Microphone error ($n).")
                 if (n == 0) continue
-                applyGain(buf, n)
+                process(buf, n, tmp)
                 val w = track.write(buf, 0, n)
                 if (w < 0) throw IllegalStateException("Speaker error ($w).")
             }
@@ -267,6 +302,7 @@ class VoiceService : Service() {
             try { rec?.release() } catch (e: Exception) { }
             try { noiseFx?.release() } catch (e: Exception) { }
             try { agcFx?.release() } catch (e: Exception) { }
+            try { aecFx?.release() } catch (e: Exception) { }
             try { track?.pause() } catch (e: Exception) { }
             try { track?.flush() } catch (e: Exception) { }
             try { track?.release() } catch (e: Exception) { }
@@ -274,12 +310,46 @@ class VoiceService : Service() {
         }
     }
 
-    /** Voice boost with a soft limiter, so loud speech is rounded off instead of crackling. */
-    private fun applyGain(buf: ShortArray, n: Int) {
+    /**
+     * 1. 120 Hz high-pass filter (removes low rumble that feeds back easily)
+     * 2. echo guard: when you are not speaking, the microphone is muted, so the room and the speaker
+     *    sound cannot loop back. It opens within 2 ms when you speak and stays open 0.2 s after.
+     * 3. voice boost with a soft limiter, so loud speech is rounded off instead of crackling.
+     */
+    private fun process(buf: ShortArray, n: Int, tmp: FloatArray) {
+        var sumSq = 0.0
+        for (i in 0 until n) {
+            val x = buf[i] / 32768f
+            val y = HP_COEF * (hpPrevOut + x - hpPrevIn)
+            hpPrevIn = x
+            hpPrevOut = y
+            tmp[i] = y
+            sumSq += (y * y).toDouble()
+        }
+        val rms = sqrt(sumSq / n).toFloat()
+
+        val guard = gate
+        if (guard <= 0) {
+            gateOpen = true
+        } else {
+            val threshold = 10f.pow((-60f + guard * 3f) / 20f)      // -57 dB ... -30 dB
+            if (rms > threshold) {
+                gateOpen = true
+                holdSamples = SAMPLE_RATE / 5
+            } else {
+                holdSamples -= n
+                if (holdSamples <= 0) gateOpen = false
+            }
+        }
+        val target = if (gateOpen) 1f else 0f
+        val coef = if (target > gateGain) 0.0104f else 0.00035f     // open in ~2 ms, close in ~60 ms
+
         val g = gain
         var peak = 0f
+        var gg = gateGain
         for (i in 0 until n) {
-            var x = buf[i] / 32768f * g
+            gg += (target - gg) * coef
+            var x = tmp[i] * gg * g
             val ax = abs(x)
             if (ax > peak) peak = ax
             if (ax > 0.8f) {
@@ -289,6 +359,7 @@ class VoiceService : Service() {
             val v = (x * 32767f).toInt()
             buf[i] = min(32767, max(-32768, v)).toShort()
         }
+        gateGain = gg
         level = min(peak, 1f)
     }
 

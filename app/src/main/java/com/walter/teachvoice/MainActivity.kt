@@ -42,6 +42,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var txtGain: TextView
     private lateinit var cbNoise: CheckBox
     private lateinit var cbAgc: CheckBox
+    private lateinit var cbLowDelay: CheckBox
+    private lateinit var cbAec: CheckBox
+    private lateinit var seekGate: SeekBar
+    private lateinit var txtGate: TextView
 
     private lateinit var audioManager: AudioManager
     private lateinit var prefs: SharedPreferences
@@ -94,11 +98,19 @@ class MainActivity : AppCompatActivity() {
         txtGain = findViewById(R.id.txtGain)
         cbNoise = findViewById(R.id.cbNoise)
         cbAgc = findViewById(R.id.cbAgc)
+        cbLowDelay = findViewById(R.id.cbLowDelay)
+        cbAec = findViewById(R.id.cbAec)
+        seekGate = findViewById(R.id.seekGate)
+        txtGate = findViewById(R.id.txtGate)
 
         seekGain.progress = prefs.getInt("gain", 5)
         cbNoise.isChecked = prefs.getBoolean("noise", true)
-        cbAgc.isChecked = prefs.getBoolean("agc", false)
+        cbAgc.isChecked = prefs.getBoolean("agc2", false)
+        cbLowDelay.isChecked = prefs.getBoolean("lowdelay", true)
+        cbAec.isChecked = prefs.getBoolean("aec", false)
+        seekGate.progress = prefs.getInt("gate", 5)
         applyGainFromSeekBar()
+        applyGateFromSeekBar()
 
         seekGain.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -110,7 +122,18 @@ class MainActivity : AppCompatActivity() {
             override fun onStopTrackingTouch(seekBar: SeekBar?) {}
         })
         cbNoise.setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean("noise", checked).apply() }
-        cbAgc.setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean("agc", checked).apply() }
+        cbAgc.setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean("agc2", checked).apply() }
+        cbLowDelay.setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean("lowdelay", checked).apply() }
+        cbAec.setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean("aec", checked).apply() }
+        seekGate.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                applyGateFromSeekBar()
+                prefs.edit().putInt("gate", progress).apply()
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
 
         btnBluetooth.setOnClickListener {
             try {
@@ -187,6 +210,11 @@ class MainActivity : AppCompatActivity() {
         txtGain.text = String.format("%.1fx", g)
     }
 
+    private fun applyGateFromSeekBar() {
+        VoiceService.gate = seekGate.progress
+        txtGate.text = if (seekGate.progress == 0) "Off" else seekGate.progress.toString()
+    }
+
     private fun requestStart() {
         if (devices.isEmpty()) {
             Toast.makeText(this, "Connect a Bluetooth speaker first.", Toast.LENGTH_LONG).show()
@@ -206,12 +234,15 @@ class MainActivity : AppCompatActivity() {
     private fun startVoice() {
         val device = devices.getOrNull(spDevices.selectedItemPosition) ?: return
         applyGainFromSeekBar()
+        applyGateFromSeekBar()
         VoiceService.lastError = null
         val intent = Intent(this, VoiceService::class.java)
             .setAction(VoiceService.ACTION_START)
             .putExtra(VoiceService.EXTRA_DEVICE_ID, device.id)
             .putExtra(VoiceService.EXTRA_NOISE, cbNoise.isChecked)
             .putExtra(VoiceService.EXTRA_AGC, cbAgc.isChecked)
+            .putExtra(VoiceService.EXTRA_AEC, cbAec.isChecked)
+            .putExtra(VoiceService.EXTRA_LOW_DELAY, cbLowDelay.isChecked)
         startingUntil = SystemClock.elapsedRealtime() + 3000
         ContextCompat.startForegroundService(this, intent)
     }
@@ -257,6 +288,8 @@ class MainActivity : AppCompatActivity() {
         spDevices.isEnabled = !running
         cbNoise.isEnabled = !running
         cbAgc.isEnabled = !running
+        cbLowDelay.isEnabled = !running
+        cbAec.isEnabled = !running
         btnVoice.isEnabled = running || starting || devices.isNotEmpty()
     }
 }
