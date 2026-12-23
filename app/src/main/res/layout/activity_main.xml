@@ -105,6 +105,36 @@
             android:max="30"
             android:progress="5" />
 
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Echo guard (mutes the microphone when you stop talking)"
+                android:textColor="#BBBBBB"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/txtGate"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="5"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <SeekBar
+            android:id="@+id/seekGate"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:max="10"
+            android:progress="5" />
+
         <CheckBox
             android:id="@+id/cbNoise"
             android:layout_width="wrap_content"
@@ -117,7 +147,22 @@
             android:id="@+id/cbAgc"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Auto volume (evens out loud and quiet speech)"
+            android:text="Auto volume (can add echo, keep off)"
+            android:textColor="#FFFFFF" />
+
+        <CheckBox
+            android:id="@+id/cbLowDelay"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:checked="true"
+            android:text="Low delay (turn off if the sound crackles)"
+            android:textColor="#FFFFFF" />
+
+        <CheckBox
+            android:id="@+id/cbAec"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Echo canceller (try it, helps on some phones)"
             android:textColor="#FFFFFF" />
 
         <TextView
